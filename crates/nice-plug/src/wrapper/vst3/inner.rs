@@ -693,6 +693,38 @@ impl<P: Vst3Plugin> WrapperInner<P> {
     }
 }
 
+impl<P: Vst3Plugin> WrapperInner<P> {
+    // On Linux, tasks scheduled off the main thread before the editor's run-loop timer exists run
+    // on the shared background worker. `WrapperView::attached()` holds `editor_window.borrow_mut()`
+    // while it spawns the editor, so a plain `borrow()` here panics ("already mutably borrowed")
+    // and kills the worker for the whole process. `Fragile::get()` also panics off its owning
+    // thread. Notifications that can't reach the editor right now are dropped: an editor that is
+    // still being created reads current values when it starts.
+    #[cfg(feature = "editor")]
+    fn with_editor_window(
+        &self,
+        f: impl FnOnce(&SpawnedEditor<<P::Editor as Editor>::Handle>),
+    ) -> bool {
+        let Ok(slot) = self.editor_window.try_borrow() else {
+            crate::nice_trace!(
+                "editor window busy (attach/remove in progress); notification dropped"
+            );
+            return false;
+        };
+        match slot.as_ref().map(|w| w.try_get()) {
+            Some(Ok(editor_window)) => {
+                f(editor_window);
+                true
+            }
+            Some(Err(_)) => {
+                crate::nice_trace!("editor notification on a non-GUI thread; dropped");
+                false
+            }
+            None => false,
+        }
+    }
+}
+
 impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
     fn execute(&self, task: Task<P>, is_gui_thread: bool) {
         // This function is always called from the main thread
@@ -702,21 +734,18 @@ impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
             Task::StateChanged => {
                 use nice_plug_core::editor::EditorHandle;
 
-                if let Some(editor_window) = self.editor_window.borrow().as_ref() {
-                    editor_window.get().handle.state_changed();
-                }
+                self.with_editor_window(|editor_window| editor_window.handle.state_changed());
             }
             #[cfg(feature = "editor")]
             Task::ParameterValueChanged(param_hash, normalized_value) => {
                 use nice_plug_core::editor::EditorHandle;
 
-                if let Some(editor_window) = self.editor_window.borrow().as_ref() {
-                    let param_id = &self.param_id_by_hash[&param_hash];
+                let param_id = &self.param_id_by_hash[&param_hash];
+                self.with_editor_window(|editor_window| {
                     editor_window
-                        .get()
                         .handle
-                        .param_value_changed(param_id, normalized_value);
-                }
+                        .param_value_changed(param_id, normalized_value)
+                });
             }
             Task::TriggerRestart(flags) => match &*self.component_handler.borrow() {
                 Some(handler) => unsafe {
@@ -750,12 +779,11 @@ impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
             Task::CallMainThread => {
                 use nice_plug_core::editor::EditorHandle;
 
-                if let Some(editor_window) = self.editor_window.borrow().as_ref() {
-                    let editor_window = editor_window.get();
+                self.with_editor_window(|editor_window| {
                     editor_window
                         .handle
                         .host_main_thread_callback(&editor_window.window)
-                }
+                });
             }
         }
     }
