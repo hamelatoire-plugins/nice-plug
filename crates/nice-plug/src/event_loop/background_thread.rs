@@ -94,16 +94,23 @@ impl<T: Send + 'static, E: MainThreadExecutor<T> + 'static> WorkerThread<T, E> {
 
 impl<T, E> Drop for WorkerThread<T, E> {
     fn drop(&mut self) {
-        // The thread is shut down and joined when the handle is dropped
-        self.tasks_sender
-            .send(Message::Shutdown)
-            .expect("Failed while sending worker thread shutdown request");
-        self.join_handle
+        let join_handle = self
+            .join_handle
             .take()
             // Only possible if the WorkerThread got dropped twice, somehow?
-            .expect("Missing Worker thread JoinHandle")
-            .join()
-            .expect("Worker thread panicked");
+            .expect("Missing Worker thread JoinHandle");
+
+        // If the last instance was closed while one of its tasks was running, then the worker held
+        // the last reference to it and this runs on the worker itself. It can't join itself. It
+        // stops on its own once the sender is dropped, right after this.
+        if join_handle.thread().id() == thread::current().id() {
+            return;
+        }
+
+        // Otherwise the thread is shut down and joined when the handle is dropped. Sending only
+        // fails if the thread has already stopped, and then there's nothing left to shut down.
+        let _ = self.tasks_sender.send(Message::Shutdown);
+        join_handle.join().expect("Worker thread panicked");
     }
 }
 
@@ -147,13 +154,9 @@ where
         match tasks_receiver.recv() {
             Ok(Message::Task((task, executor))) => match executor.upgrade() {
                 Some(e) => e.execute(task, true),
-                None => {
-                    nice_trace!(
-                        "Received a new task but the executor is no longer alive, shutting down \
-                         worker"
-                    );
-                    return;
-                }
+                // That instance was closed with this task still queued. Other instances may share
+                // this thread, so it keeps running until the last one shuts it down.
+                None => nice_trace!("Skipped a task whose executor is no longer alive"),
             },
             Ok(Message::Shutdown) => return,
             Err(err) => {
@@ -164,5 +167,129 @@ where
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    enum Task {
+        /// Reports that it started, then waits until it's told to go on.
+        Block(mpsc::Sender<()>, mpsc::Receiver<()>),
+        Report(mpsc::Sender<()>),
+    }
+
+    /// `ID` gives each test a worker thread of its own, since they're shared by type.
+    struct Executor<const ID: usize>;
+
+    impl<const ID: usize> MainThreadExecutor<Task> for Executor<ID> {
+        fn execute(&self, task: Task, _is_gui_thread: bool) {
+            match task {
+                Task::Block(started, go_on) => {
+                    started.send(()).unwrap();
+                    let _ = go_on.recv_timeout(TIMEOUT);
+                }
+                Task::Report(done) => done.send(()).unwrap(),
+            }
+        }
+    }
+
+    /// Two instances of a plugin. The first keeps the worker busy while the second queues a task
+    /// and closes, so the worker reaches that task after its executor is gone.
+    fn close_an_instance_with_a_task_queued<const ID: usize>()
+    -> (Arc<Executor<ID>>, BackgroundThread<Task, Executor<ID>>) {
+        let open = Arc::new(Executor::<ID>);
+        let open_thread = BackgroundThread::get_or_create(Arc::downgrade(&open));
+        let closing = Arc::new(Executor::<ID>);
+        let closing_thread = BackgroundThread::get_or_create(Arc::downgrade(&closing));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (go_on_tx, go_on_rx) = mpsc::channel();
+        assert!(open_thread.schedule(Task::Block(started_tx, go_on_rx)));
+        started_rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(closing_thread.schedule(Task::Report(mpsc::channel().0)));
+        drop(closing);
+        drop(closing_thread);
+        go_on_tx.send(()).unwrap();
+        // Long enough for the worker to reach the closed instance's task.
+        thread::sleep(Duration::from_millis(200));
+
+        (open, open_thread)
+    }
+
+    #[test]
+    fn closing_an_instance_with_a_task_queued_leaves_the_others_working() {
+        let (_open, open_thread) = close_an_instance_with_a_task_queued::<0>();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let scheduled = open_thread.schedule(Task::Report(done_tx));
+        let ran = done_rx.recv_timeout(TIMEOUT).is_ok();
+        // Dropping the handle can panic too, which is the other test's business.
+        std::mem::forget(open_thread);
+        assert!(scheduled, "the task wasn't accepted");
+        assert!(ran, "the task never ran");
+    }
+
+    /// Owns its background thread, as the plugin wrappers do.
+    struct Wrapper {
+        background_thread: Mutex<Option<BackgroundThread<Task, Wrapper>>>,
+        closed: mpsc::Sender<bool>,
+    }
+
+    impl MainThreadExecutor<Task> for Wrapper {
+        fn execute(&self, task: Task, is_gui_thread: bool) {
+            Executor::<2>.execute(task, is_gui_thread);
+        }
+    }
+
+    impl Drop for Wrapper {
+        fn drop(&mut self) {
+            let background_thread = self.background_thread.lock().take();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(background_thread);
+            }));
+            let _ = self.closed.send(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn an_instance_closed_while_its_task_runs_closes_cleanly_on_the_worker() {
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let wrapper = Arc::new(Wrapper {
+            background_thread: Mutex::new(None),
+            closed: closed_tx,
+        });
+        *wrapper.background_thread.lock() =
+            Some(BackgroundThread::get_or_create(Arc::downgrade(&wrapper)));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (go_on_tx, go_on_rx) = mpsc::channel();
+        let task = Task::Block(started_tx, go_on_rx);
+        assert!(
+            wrapper
+                .background_thread
+                .lock()
+                .as_ref()
+                .unwrap()
+                .schedule(task)
+        );
+        started_rx.recv_timeout(TIMEOUT).unwrap();
+        // The worker now holds the last reference, so the wrapper is dropped there.
+        drop(wrapper);
+        go_on_tx.send(()).unwrap();
+
+        assert_eq!(closed_rx.recv_timeout(TIMEOUT), Ok(true));
+    }
+
+    #[test]
+    fn the_last_instance_closes_cleanly_after_one_closed_with_a_task_queued() {
+        let (open, open_thread) = close_an_instance_with_a_task_queued::<1>();
+        drop(open);
+        drop(open_thread);
     }
 }
