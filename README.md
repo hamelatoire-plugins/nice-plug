@@ -1,12 +1,14 @@
 > [!NOTE]
 > This is a temporary fork of [nice-plug](https://codeberg.org/RustAudio/nice-plug), kept for the plugins in [open-plugins](https://github.com/hamelatoire-plugins/open-plugins). For anything else, use the original. It isn't maintained by the nice-plug project, so don't report problems with it there.
 >
-> It is nice-plug at `93940e8d43` with two fixes to the background worker that a plugin's instances share:
+> It is nice-plug at `93940e8d43` with three fixes. Two are to the background worker that a plugin's instances share:
 >
 > - The worker keeps running when an instance closes with a task queued. This fix was written with an AI tool.
 > - A VST3 editor opening or closing no longer crashes the worker on Linux. This is [pull request 111](https://codeberg.org/RustAudio/nice-plug/pulls/111) by Jarad DeLorenzo, for [issue 110](https://codeberg.org/RustAudio/nice-plug/issues/110).
 >
-> open-plugins goes back to the original once it has a fix for both.
+> The third keeps an egui window that asks for every next frame redrawing on macOS. Its cause is in baseview 0.4.2, which loses a redraw asked for while it draws. This fix was written with an AI tool.
+>
+> open-plugins goes back to the original once it has a fix for all three.
 
 <div align="center">
 <img src="https://codeberg.org/RustAudio/nice-plug/raw/branch/main/branding/logo.svg" width="84px" height="84px"/>
