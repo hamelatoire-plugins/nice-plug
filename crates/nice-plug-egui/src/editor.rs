@@ -18,7 +18,7 @@ use nice_plug_core::editor::{
 use parking_lot::Mutex;
 use std::error::Error;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub struct EguiNiceSettings {
@@ -102,6 +102,8 @@ struct UserAppWrapper<A: NiceEguiApp> {
     gui_context: GuiContext,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     egui_state: Arc<EguiEditorState>,
+    /// Whether egui asked for another frame right away. See `ui`.
+    redraw_asked: Arc<AtomicBool>,
 }
 
 impl<A: NiceEguiApp> egui_baseview::App for UserAppWrapper<A> {
@@ -112,6 +114,16 @@ impl<A: NiceEguiApp> egui_baseview::App for UserAppWrapper<A> {
     ) -> Result<(), baseview::HandlerError> {
         *self.egui_ctx.lock() = Some(egui_ctx.clone());
 
+        // The callback egui-baseview sets, which also notes the request for `ui`.
+        let waker = frame.baseview_window().waker();
+        let redraw_asked = self.redraw_asked.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                redraw_asked.store(true, Ordering::Relaxed);
+            }
+            waker.request_redraw_after(info.delay);
+        });
+
         self.user_app
             .lock()
             .build(egui_ctx, self.gui_context.clone(), frame)
@@ -119,6 +131,14 @@ impl<A: NiceEguiApp> egui_baseview::App for UserAppWrapper<A> {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut egui_baseview::Frame) {
         self.user_app.lock().ui(ui, frame);
+
+        // On macOS, baseview 0.4.2 loses a redraw asked for through its waker while it draws: the
+        // display link already runs, so nothing is noted, and it's paused once the frame is done.
+        // An editor that asks for every next frame then stands still. Asking the window itself is
+        // noted, so do that for the requests egui made during this frame.
+        if self.redraw_asked.swap(false, Ordering::Relaxed) {
+            frame.baseview_window().request_redraw();
+        }
     }
 
     fn resized(&mut self, size: baseview::WindowSize) {
@@ -244,6 +264,7 @@ impl<A: NiceEguiApp> Editor for EguiEditor<A> {
                 gui_context,
                 egui_ctx,
                 egui_state: egui_state.clone(),
+                redraw_asked: Arc::new(AtomicBool::new(false)),
             },
             host,
         )?;
